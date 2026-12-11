@@ -1,0 +1,524 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Geo and planner tests</title>
+<body style="font:14px monospace">
+<pre id="out">running…</pre>
+<script src="../js/config.js"></script>
+<script src="../js/quota.js"></script>
+<script src="../js/geo.js"></script>
+<script src="../js/google.js"></script>
+<script src="../js/planner.js"></script>
+<script>
+(async function () {
+  const lines = [];
+  let failed = 0;
+  async function test(name, fn) {
+    try { await fn(); lines.push('PASS ' + name); }
+    catch (e) { failed++; lines.push('FAIL ' + name + ' — ' + e.message); }
+  }
+  function eq(a, b, msg) {
+    if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error((msg || '') + ' expected ' + JSON.stringify(b) + ' got ' + JSON.stringify(a));
+  }
+  function near(a, b, tol, msg) {
+    if (Math.abs(a - b) > tol) throw new Error((msg || '') + ' expected ~' + b + ' got ' + a);
+  }
+  function ok(c, msg) { if (!c) throw new Error(msg); }
+  const mem = () => { const m = {}; return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); } }; };
+
+  // ---- synthetic road: due east along lat 40.0, positions in km ------------------
+  const LAT = 40.0, LNG0 = -100.0, KM = 1 / 85.2;       // ~1 km of longitude at this latitude
+  const pt = (km) => ({ lat: LAT, lng: LNG0 + km * KM });
+  function step(fromKm, toKm, durS, instr, maneuver) {
+    const mid = (fromKm + toKm) / 2;
+    return {
+      distanceMeters: Math.round((toKm - fromKm) * 1000), staticDuration: durS + 's',
+      polyline: { encodedPolyline: HHGGeo.encodePolyline([pt(fromKm), pt(mid), pt(toKm)]) },
+      navigationInstruction: { maneuver: maneuver || 'TURN_RIGHT', instructions: instr },
+    };
+  }
+  function driveRoute(durationS) {
+    return {
+      duration: durationS + 's',
+      legs: [{ steps: [
+        step(0, 1.5, 120, 'Head east'),
+        step(1.5, 3, 100, 'Turn right onto Allenby St'),
+        step(3, 8, 180, 'Take the ramp onto Highway 4', 'RAMP_RIGHT'),   // 100 km/h
+        step(8, 10, 150, 'Turn left onto Herzl St'),
+      ] }],
+    };
+  }
+
+  // ---- geo -----------------------------------------------------------------------
+  await test('polyline round trip', () => {
+    const pts = [{ lat: 40.08531, lng: -100.78176 }, { lat: 40.0901, lng: -100.8 }, { lat: 39.9, lng: -100.7 }];
+    const back = HHGGeo.decodePolyline(HHGGeo.encodePolyline(pts));
+    eq(back.length, 3);
+    near(back[2].lat, 39.9, 1e-5); near(back[1].lng, -100.8, 1e-5);
+  });
+
+  await test('decodes the Google documentation example', () => {
+    const p = HHGGeo.decodePolyline('_p~iF~ps|U_ulLnnqC_mqNvxq`@');
+    near(p[0].lat, 38.5, 1e-5); near(p[0].lng, -120.2, 1e-5);
+    near(p[2].lat, 43.252, 1e-5); near(p[2].lng, -126.453, 1e-5);
+  });
+
+  await test('haversine ~1 km east at this latitude', () => {
+    near(HHGGeo.haversine(pt(0), pt(1)), 1000, 5);
+  });
+
+  await test('route end time equals the route duration, traffic scaling applied', () => {
+    const m = HHGGeo.buildRoute(driveRoute(605));      // static total 550 s -> scale 1.1
+    near(m.totalDurS, 605, 1e-6);
+    near(m.timeAtDist(m.totalDist), 605, 1e-6);
+    near(m.scale, 1.1, 1e-9);
+    near(m.timeAtDist(1500), 132, 0.5);                 // end of step 1 = 120 * 1.1
+    near(m.timeAtDist(750), 66, 0.5);                   // halfway through step 1
+    near(m.totalDist, 10000, 30);
+  });
+
+  await test('timeAt is monotonic and clamped', () => {
+    const m = HHGGeo.buildRoute(driveRoute(550));
+    let prev = -1;
+    for (let d = 0; d <= m.totalDist; d += 250) { const v = m.timeAtDist(d); ok(v >= prev, 'not monotonic at ' + d); prev = v; }
+    near(m.timeAtDist(-5), 0, 1e-9);
+    near(m.timeAtDist(1e9), 550, 1e-6);
+  });
+
+  await test('candidates skip highway steps and ramps; C is last', () => {
+    const m = HHGGeo.buildRoute(driveRoute(550));
+    const cs = HHGGeo.candidates(m, { spacingM: 800, maxCandidates: 30 });
+    const ds = cs.map((c) => Math.round(c.dist / 100) / 10);
+    for (const c of cs.slice(0, -1)) ok(!(c.dist > 3000 && c.dist < 8000), 'candidate on the highway at ' + c.dist);
+    ok(cs.some((c) => Math.abs(c.dist - 1500) < 30), 'missing the 1.5 km junction: ' + ds);
+    ok(!cs.some((c) => Math.abs(c.dist - 3000) < 30), 'ramp junction at 3 km should be dropped');
+    ok(!cs.some((c) => Math.abs(c.dist - 8000) < 30), 'junction at 8 km (end of highway) should be dropped');
+    ok(cs.some((c) => c.dist > 8000 && c.dist < 10000 - 200), 'gap fill should cover the last street');
+    eq(cs[cs.length - 1].isEnd, true);
+    near(cs[cs.length - 1].dist, m.totalDist, 1e-6);
+    near(cs[cs.length - 1].tSec, 550, 1e-6);
+    cs.forEach((c, i) => { if (i) ok(c.dist > cs[i - 1].dist, 'not strictly increasing'); });
+  });
+
+  await test('gap fill spacing: no gap wider than S on drivable stretches', () => {
+    const m = HHGGeo.buildRoute(driveRoute(550));
+    const cs = HHGGeo.candidates(m, { spacingM: 800, maxCandidates: 30 });
+    const drivable = cs.filter((c) => c.dist <= 3000);
+    for (let i = 1; i < drivable.length; i++) ok(drivable[i].dist - drivable[i - 1].dist <= 800 + 1, 'gap too wide before ' + drivable[i].dist);
+  });
+
+  await test('hint comes from the step instruction', () => {
+    const m = HHGGeo.buildRoute(driveRoute(550));
+    const cs = HHGGeo.candidates(m, { spacingM: 800, maxCandidates: 30 });
+    eq(cs.find((c) => c.dist > 1600 && c.dist < 3000).hint, 'on Allenby St', 'hint inside step 2');
+    eq(cs.find((c) => c.dist > 8000 && c.dist < 9900).hint, 'on Herzl St', 'hint inside step 4');
+  });
+
+  await test('cap N keeps N points including C', () => {
+    const m = HHGGeo.buildRoute(driveRoute(550));
+    eq(HHGGeo.candidates(m, { spacingM: 800, maxCandidates: 3 }).length, 3);
+    eq(HHGGeo.candidates(m, { spacingM: 800, maxCandidates: 1 }).length, 1);
+    const wide = HHGGeo.candidates(m, { spacingM: 300, maxCandidates: 60 });
+    ok(wide.length > HHGGeo.candidates(m, { spacingM: 800, maxCandidates: 60 }).length, 'denser spacing should give more points');
+  });
+
+  await test('pathTo ends at the requested distance', () => {
+    const m = HHGGeo.buildRoute(driveRoute(550));
+    const p = m.pathTo(2000);
+    const end = p[p.length - 1];
+    near(HHGGeo.haversine(pt(0), end), 2000, 30);
+  });
+
+  // ---- google.js -----------------------------------------------------------------
+  function fakeFetch(handler) {
+    const calls = [];
+    const f = async (url, init) => {
+      const call = { url, headers: init.headers, body: JSON.parse(init.body) };
+      calls.push(call);
+      const r = handler(call);
+      return { ok: r.status === undefined || r.status < 400, status: r.status || 200, statusText: 'x', json: async () => r.json };
+    };
+    return { f, calls };
+  }
+  const mkQuota = (s) => { const q = HHGQuota.create({ storage: mem() }); if (s) q.saveSettings(s); return q; };
+
+  await test('drive request: body, headers and Pro billing when traffic-aware', async () => {
+    const q = mkQuota();
+    const ff = fakeFetch(() => ({ json: { routes: [driveRoute(600)] } }));
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: ff.f });
+    const r = await g.drive({ origin: 'Maplewood 1, Springfield', destination: '40.1,-100.8', departMs: Date.now() + 3600e3, trafficAware: true });
+    eq(r.duration, '600s');
+    const c = ff.calls[0];
+    eq(c.headers['X-Goog-Api-Key'], 'KEY');
+    ok(/routes\.legs\.steps\.polyline/.test(c.headers['X-Goog-FieldMask']), 'field mask');
+    eq(c.body.origin, { address: 'Maplewood 1, Springfield' });
+    eq(c.body.destination, { location: { latLng: { latitude: 40.1, longitude: -100.8 } } });
+    eq(c.body.travelMode, 'DRIVE'); eq(c.body.routingPreference, 'TRAFFIC_AWARE');
+    ok(!!c.body.departureTime, 'departureTime');
+    eq(q.monthReport().rows.find((x) => x.sku === 'routesPro').used, 1);
+  });
+
+  await test('drive request: not traffic-aware bills Essentials and sends no departure time', async () => {
+    const q = mkQuota();
+    const ff = fakeFetch(() => ({ json: { routes: [driveRoute(600)] } }));
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: ff.f });
+    await g.drive({ origin: 'a', destination: 'b', departMs: Date.now(), trafficAware: false });
+    ok(!ff.calls[0].body.departureTime, 'no departureTime');
+    eq(ff.calls[0].body.routingPreference, 'TRAFFIC_UNAWARE');
+    eq(q.monthReport().rows.find((x) => x.sku === 'routesEssentials').used, 1);
+  });
+
+  await test('past departure is moved to now for traffic-aware requests', async () => {
+    const ff = fakeFetch(() => ({ json: { routes: [driveRoute(600)] } }));
+    const g = HHGGoogle.create(mkQuota(), { getKey: () => 'KEY', fetch: ff.f });
+    await g.drive({ origin: 'a', destination: 'b', departMs: Date.now() - 3600e3, trafficAware: true });
+    ok(Date.parse(ff.calls[0].body.departureTime) > Date.now(), 'must be in the future');
+  });
+
+  await test('no key: no request and nothing counted', async () => {
+    const q = mkQuota();
+    const ff = fakeFetch(() => ({ json: {} }));
+    const g = HHGGoogle.create(q, { getKey: () => '', fetch: ff.f });
+    let err; try { await g.drive({ origin: 'a', destination: 'b', departMs: 0, trafficAware: false }); } catch (e) { err = e; }
+    ok(err instanceof HHGGoogle.RoutesError, 'RoutesError'); eq(ff.calls.length, 0);
+    eq(q.monthReport().rows.find((x) => x.sku === 'routesEssentials').used, 0);
+  });
+
+  await test('HTTP error becomes RoutesError with status and message', async () => {
+    const ff = fakeFetch(() => ({ status: 403, json: { error: { message: 'API not enabled' } } }));
+    const g = HHGGoogle.create(mkQuota(), { getKey: () => 'KEY', fetch: ff.f });
+    let err; try { await g.drive({ origin: 'a', destination: 'b', departMs: 0, trafficAware: false }); } catch (e) { err = e; }
+    eq(err.status, 403); eq(err.message, 'API not enabled');
+  });
+
+  await test('limit refusal throws QuotaError before any request', async () => {
+    const q = mkQuota({ limits: { routesPro: 0 } });
+    const ff = fakeFetch(() => ({ json: { routes: [] } }));
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: ff.f });
+    let err; try { await g.drive({ origin: 'a', destination: 'b', departMs: 0, trafficAware: true }); } catch (e) { err = e; }
+    ok(err instanceof HHGGoogle.QuotaError, 'QuotaError'); eq(ff.calls.length, 0);
+  });
+
+  // ---- planner.prepare -----------------------------------------------------------
+  await test('prepare builds the model and candidates by mode', async () => {
+    const q = mkQuota();
+    const ff = fakeFetch(() => ({ json: { routes: [driveRoute(605)] } }));
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: ff.f });
+    const mod = await HHGPlanner.prepare({ google: g, settings: q.getSettings() }, { origin: 'a', driverDest: 'c', departMs: Date.now(), mode: 'moderate' });
+    eq(mod.trafficAware, true); eq(mod.params.spacingM, 800);
+    near(mod.model.totalDurS, 605, 1e-6);
+    ok(mod.cands.length >= 4, 'candidates');
+    const sav = await HHGPlanner.prepare({ google: g, settings: q.getSettings() }, { origin: 'a', driverDest: 'c', departMs: Date.now(), mode: 'saving' });
+    eq(sav.trafficAware, false);
+    ok(sav.cands.length <= mod.cands.length, 'cost saving should not have more candidates');
+  });
+
+  await test('prepare uses overridden mode parameters from settings', async () => {
+    const q = mkQuota({ modeParams: { moderate: { spacingM: 300, maxCandidates: 4 } } });
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: fakeFetch(() => ({ json: { routes: [driveRoute(550)] } })).f });
+    const mod = await HHGPlanner.prepare({ google: g, settings: q.getSettings() }, { origin: 'a', driverDest: 'c', departMs: Date.now(), mode: 'moderate' });
+    eq(mod.cands.length, 4);
+  });
+
+  await test('prepare: no route found', async () => {
+    const q = mkQuota();
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: fakeFetch(() => ({ json: {} })).f });
+    let err; try { await HHGPlanner.prepare({ google: g, settings: q.getSettings() }, { origin: 'a', driverDest: 'c', departMs: Date.now(), mode: 'moderate' }); } catch (e) { err = e; }
+    ok(err && /No driving route/.test(err.message), 'message');
+  });
+
+  // ---- transit parsing and planning ----------------------------------------------
+  const iso = (ms) => new Date(ms).toISOString();
+  const WALK = (sec) => ({ travelMode: 'WALK', staticDuration: sec + 's', polyline: { encodedPolyline: HHGGeo.encodePolyline([pt(0), pt(0.1)]) } });
+  function TRANSIT(depMs, arrMs, name) {
+    return {
+      travelMode: 'TRANSIT', staticDuration: Math.round((arrMs - depMs) / 1000) + 's',
+      polyline: { encodedPolyline: HHGGeo.encodePolyline([pt(0), pt(5)]) },
+      transitDetails: {
+        headsign: 'Somewhere', stopDetails: { departureStop: { name: 'Stop ' + name }, arrivalStop: { name: 'End ' + name }, departureTime: iso(depMs), arrivalTime: iso(arrMs) },
+        transitLine: { nameShort: name, color: '#c00', vehicle: { type: 'BUS' } },
+      },
+    };
+  }
+  const T0 = Date.UTC(2026, 10, 12, 8, 0, 0);       // departure used in these tests
+
+  await test('summarize: arrival = last transit arrival + trailing walk; transfers counted', () => {
+    const r = HHGPlanner.summarizeTransit({ duration: '3000s', legs: [{ steps: [WALK(120), TRANSIT(T0 + 600e3, T0 + 1200e3, '5'), WALK(60), TRANSIT(T0 + 1300e3, T0 + 1800e3, '18'), WALK(90)] }] }, T0);
+    eq(r.arrivalMs, T0 + 1800e3 + 90e3);
+    eq(r.transfers, 1); eq(r.lines.map((l) => l.name), ['5', '18']);
+    eq(r.boardMs, T0 + 600e3); eq(r.walkS, 120 + 60 + 90);
+    eq(r.drawSteps.length, 5); ok(r.drawSteps[1].color === '#c00', 'line color');
+  });
+
+  await test('summarize: walking-only result uses departure + duration', () => {
+    const r = HHGPlanner.summarizeTransit({ duration: '900s', legs: [{ steps: [WALK(900)] }] }, T0);
+    eq(r.arrivalMs, T0 + 900e3); eq(r.transfers, 0); eq(r.lines.length, 0);
+  });
+
+  // Fake world. B is far east. Transit from near the 2.27 km "hub" is fast; elsewhere
+  // it takes 3 min per km to B at 12 km plus 10 min. `opts` tweak the world per test.
+  function world(opts) {
+    opts = opts || {};
+    const calls = [], state = { inflight: 0, maxInflight: 0 };
+    const handler = (call) => {
+      const b = call.body;
+      if (b.travelMode === 'DRIVE') return { json: { routes: [driveRoute(550)] } };
+      calls.push(b);
+      const o = b.origin.location ? b.origin.location.latLng : null;
+      const km = o ? (o.longitude - LNG0) * 85.2 : 0;             // string origin = A
+      const dep = Date.parse(b.departureTime);
+      if (opts.noTransitAfterKm && km > opts.noTransitAfterKm) return { json: {} };
+      if (opts.allEmpty) return { json: {} };
+      let minutes;
+      if (opts.center !== undefined) minutes = 20 + 60 * Math.abs(km - opts.center);
+      else if (opts.flat) minutes = opts.flat;
+      else if (km >= 2.0 && km <= 2.6) minutes = 8;
+      else minutes = 3 * Math.abs(12 - km) + 10;
+      const arr = dep + minutes * 60e3;
+      return { json: { routes: [{ duration: Math.round(minutes * 60) + 's', legs: [{ steps: [WALK(60), TRANSIT(dep + 60e3, arr - 30e3, 'L' + Math.round(km)), WALK(30)] }] }] } };
+    };
+    const f = async (url, init) => {
+      const call = { url, headers: init.headers, body: JSON.parse(init.body) };
+      state.inflight++; state.maxInflight = Math.max(state.maxInflight, state.inflight);
+      await new Promise((r) => setTimeout(r, 2));
+      state.inflight--;
+      const r = handler(call);
+      return { ok: (r.status || 200) < 400, status: r.status || 200, statusText: 'x', json: async () => r.json };
+    };
+    return { f, calls, state };
+  }
+  function setup(opts, settings) {
+    const q = mkQuota(settings); const w = world(opts);
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: w.f });
+    return { q, w, ctx: { google: g, settings: q.getSettings() } };
+  }
+  const INPUT = { origin: 'A', dest: 'B', driverDest: 'C', departMs: T0, mode: 'moderate' };
+
+  await test('plan picks the hub drop-off, ranks by arrival, compares to baselines', async () => {
+    const { ctx } = setup();
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    eq(res.best.job.kind, 'candidate');
+    near(res.best.job.cand.dist, 2270, 80, 'best D');
+    eq(res.ridingHelps, true);
+    ok(res.transitOnly && res.rideToEnd, 'baselines present');
+    for (let i = 1; i < res.options.length; i++) ok(res.options[i].arrivalMs >= res.options[i - 1].arrivalMs, 'not sorted');
+    ok(res.best.savedMin > 25, 'saved ' + res.best.savedMin);
+    eq(res.transitOnly.savedMin, 0);
+    ok(res.rideToEnd.savedMin > 0 && res.rideToEnd.savedMin < res.best.savedMin, 'ride-to-end in between');
+    eq(res.partial, false);
+  });
+
+  await test('plan makes one transit call per candidate plus transit-only; Pro/Essentials split', async () => {
+    const { q, ctx, w } = setup();
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    eq(w.calls.length, res.prep.cands.length + 1);
+    const rep = q.monthReport().rows;
+    eq(rep.find((x) => x.sku === 'routesEssentials').used, res.prep.cands.length + 1);
+    eq(rep.find((x) => x.sku === 'routesPro').used, 1);
+    ok(res.prep.cands.length + 1 <= HHGConfig.MODES.moderate.needs.routesEssentials, 'within the mode estimate');
+  });
+
+  await test('cost saving mode is entirely Essentials', async () => {
+    const { q, ctx } = setup();
+    await HHGPlanner.plan(ctx, Object.assign({}, INPUT, { mode: 'saving' }));
+    const rep = q.monthReport().rows;
+    eq(rep.find((x) => x.sku === 'routesPro').used, 0);
+    ok(rep.find((x) => x.sku === 'routesEssentials').used > 0, 'essentials used');
+  });
+
+  await test('transit departs at car time plus exit buffer; transit-only departs at start', async () => {
+    const { ctx, w } = setup();
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    const first = w.calls.find((b) => b.origin.address === 'A');
+    eq(Date.parse(first.departureTime), T0);
+    const c = res.prep.cands.find((x) => !x.isEnd);
+    const sent = w.calls.find((b) => b.origin.location && Math.abs(b.origin.location.latLng.longitude - c.lng) < 1e-9);
+    near(Date.parse(sent.departureTime), T0 + c.tSec * 1000 + 120000, 1);
+  });
+
+  await test('exit buffer from settings is used', async () => {
+    const { ctx, w } = setup({}, { exitBufferMin: 5 });
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    const c = res.prep.cands.find((x) => x.isEnd);
+    const sent = w.calls.find((b) => b.origin.location && Math.abs(b.origin.location.latLng.longitude - c.lng) < 1e-9);
+    near(Date.parse(sent.departureTime), T0 + c.tSec * 1000 + 300000, 1);
+  });
+
+  await test('requests are sent a few at a time', async () => {
+    const { ctx, w } = setup();
+    await HHGPlanner.plan(ctx, INPUT);
+    ok(w.state.maxInflight > 1 && w.state.maxInflight <= 6, 'max in flight ' + w.state.maxInflight);
+  });
+
+  await test('candidates with no transit are skipped', async () => {
+    const { ctx } = setup({ noTransitAfterKm: 8 });
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    ok(res.unreachable >= 2, 'unreachable ' + res.unreachable);
+    eq(res.rideToEnd, null);
+    ok(res.options.every((o) => o.job.kind !== 'ride-to-end'), 'no C option');
+    eq(res.best.job.kind, 'candidate');
+  });
+
+  await test('riding does not help: transit-only wins and is reported plainly', async () => {
+    const { ctx } = setup({ flat: 20 });              // same travel time from anywhere, so leaving later is worse
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    eq(res.best.job.kind, 'transit-only'); eq(res.ridingHelps, false);
+  });
+
+  await test('every transit request empty: clear error', async () => {
+    const { ctx } = setup({ allEmpty: true });
+    let err; try { await HHGPlanner.plan(ctx, INPUT); } catch (e) { err = e; }
+    ok(err && /No transit option/.test(err.message), 'message');
+  });
+
+  await test('only transit-only works: it is the result', async () => {
+    const { ctx } = setup({ noTransitAfterKm: 0.01 });
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    eq(res.best.job.kind, 'transit-only'); eq(res.ridingHelps, false);
+  });
+
+  await test('quota refusal mid-run stops cleanly and returns a partial result', async () => {
+    const { ctx, w } = setup({}, { limits: { routesEssentials: 5 } });
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    eq(res.partial, true); eq(res.partialReason, 'quota');
+    eq(w.calls.length, 5);
+    ok(res.options.length >= 1 && res.options.length <= 5, 'options ' + res.options.length);
+    ok(res.skipped > 0, 'some candidates were not evaluated');
+  });
+
+  await test('quota refusal before any result is an error', async () => {
+    const { ctx } = setup({}, { limits: { routesEssentials: 0 } });
+    let err; try { await HHGPlanner.plan(ctx, INPUT); } catch (e) { err = e; }
+    ok(err instanceof HHGGoogle.QuotaError, 'QuotaError');
+  });
+
+  await test('API key rejected (403) aborts with the error', async () => {
+    const q = mkQuota();
+    const f = async (url, init) => {
+      const b = JSON.parse(init.body);
+      if (b.travelMode === 'DRIVE') return { ok: true, status: 200, json: async () => ({ routes: [driveRoute(550)] }) };
+      return { ok: false, status: 403, statusText: 'Forbidden', json: async () => ({ error: { message: 'Routes API has not been used' } }) };
+    };
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: f });
+    let err; try { await HHGPlanner.plan({ google: g, settings: q.getSettings() }, INPUT); } catch (e) { err = e; }
+    eq(err.status, 403);
+  });
+
+  await test('options are ordered by arrival, then transfers', async () => {
+    const t = (id, arr, tr) => ({ job: { kind: 'candidate', id }, arrivalMs: arr, transfers: tr });
+    // via plan(): hand-built results are not possible, so check the comparator through a flat world
+    const { ctx } = setup({ flat: 10 });
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    for (let i = 1; i < res.options.length; i++) {
+      const a = res.options[i - 1], b = res.options[i];
+      ok(a.arrivalMs < b.arrivalMs || (a.arrivalMs === b.arrivalMs && a.transfers <= b.transfers), 'tie order');
+    }
+  });
+
+  await test('displayList: best, baselines, then next ranked, no duplicates', async () => {
+    const { ctx } = setup();
+    const res = await HHGPlanner.plan(ctx, INPUT);
+    const list = HHGPlanner.displayList(res);
+    eq(list[0], res.best);
+    ok(list.includes(res.transitOnly) && list.includes(res.rideToEnd), 'baselines shown');
+    eq(new Set(list).size, list.length);
+    ok(list.length <= 6, 'length ' + list.length);
+  });
+
+  // ---- milestone 4: modes, local search, downgrade ------------------------------------
+  await test('mode needs match the plan table at default settings', () => {
+    const st = mkQuota().getSettings();
+    eq(HHGPlanner.modeNeeds(st, 'saving'), { routesEssentials: 14, routesPro: 0 });
+    eq(HHGPlanner.modeNeeds(st, 'moderate'), { routesEssentials: 31, routesPro: 1 });
+    eq(HHGPlanner.modeNeeds(st, 'precise'), { routesEssentials: 65, routesPro: 1 });
+  });
+
+  await test('mode needs follow edited N', () => {
+    const st = mkQuota({ modeParams: { moderate: { maxCandidates: 10 } } }).getSettings();
+    eq(HHGPlanner.modeNeeds(st, 'moderate'), { routesEssentials: 11, routesPro: 1 });
+  });
+
+  await test('actual calls never exceed the mode needs', async () => {
+    for (const mode of ['saving', 'moderate', 'precise']) {
+      const { q, ctx } = setup({ center: 2.08 });
+      await HHGPlanner.plan(ctx, Object.assign({}, INPUT, { mode }));
+      const need = HHGPlanner.modeNeeds(ctx.settings, mode);
+      const rep = q.monthReport().rows;
+      ok(rep.find((x) => x.sku === 'routesEssentials').used <= need.routesEssentials, mode + ' essentials');
+      ok(rep.find((x) => x.sku === 'routesPro').used <= need.routesPro, mode + ' pro');
+    }
+  });
+
+  await test('cost saving: fewer candidates, no traffic, no local search', async () => {
+    const { ctx, w } = setup();
+    const res = await HHGPlanner.plan(ctx, Object.assign({}, INPUT, { mode: 'saving' }));
+    ok(res.prep.cands.length <= 12, 'N=12');
+    eq(res.localSearchPoints, 0);
+    eq(res.prep.trafficAware, false);
+  });
+
+  const PRECISE = Object.assign({}, INPUT, { mode: 'precise' });
+  await test('local search finds a point between two samples that beats every sample', async () => {
+    const off = setup({ center: 2.08 }, { modeParams: { precise: { localSearch: false } } });
+    const base = await HHGPlanner.plan(off.ctx, PRECISE);
+    eq(base.localSearchPoints, 0);
+    const on = setup({ center: 2.08 });
+    const res = await HHGPlanner.plan(on.ctx, PRECISE);
+    ok(res.localSearchPoints >= 1 && res.localSearchPoints <= 4, 'extra points ' + res.localSearchPoints);
+    eq(res.best.job.local, true); eq(res.localImproved, true);
+    ok(res.best.arrivalMs < base.best.arrivalMs, 'local search should arrive earlier');
+    eq(on.w.calls.length, res.prep.cands.length + 1 + res.localSearchPoints);
+    for (let i = 1; i < res.options.length; i++) ok(res.options[i].arrivalMs >= res.options[i - 1].arrivalMs, 'sorted');
+  });
+
+  await test('local search extra points are not on highway steps and keep their distance', async () => {
+    const { ctx } = setup({ center: 2.08 });
+    const res = await HHGPlanner.plan(ctx, PRECISE);
+    const locals = res.options.filter((o) => o.job.local).map((o) => o.job.cand);
+    ok(locals.length > 0, 'has local points');
+    for (const c of locals) {
+      ok(!(c.dist > 3000 && c.dist < 8000), 'on highway ' + c.dist);
+      for (const o of res.options) if (o.job.cand && o.job.cand !== c) ok(Math.abs(o.job.cand.dist - c.dist) >= 100, 'too close');
+    }
+  });
+
+  await test('local search is skipped when transit-only is best', async () => {
+    const { ctx } = setup({ flat: 20 });
+    const res = await HHGPlanner.plan(ctx, PRECISE);
+    eq(res.best.job.kind, 'transit-only'); eq(res.localSearchPoints, 0);
+  });
+
+  await test('moderate mode never does local search', async () => {
+    const { ctx } = setup({ center: 2.08 });
+    eq((await HHGPlanner.plan(ctx, INPUT)).localSearchPoints, 0);
+  });
+
+  await test('a limit hit during local search keeps the result, marked partial', async () => {
+    const probe = setup({ center: 2.08 });
+    const n = (await HHGPlanner.plan(probe.ctx, Object.assign({}, PRECISE, { mode: 'precise' }))).prep.cands.length + 1;
+    const { ctx, w } = setup({ center: 2.08 }, { limits: { routesEssentials: n + 1 } });
+    const res = await HHGPlanner.plan(ctx, PRECISE);
+    eq(res.partial, true); eq(res.partialReason, 'quota');
+    eq(w.calls.length, n + 1);
+    ok(res.options.length >= n, 'main results kept');
+  });
+
+  await test('downgrade: best fitting mode uses the real mode needs', () => {
+    const q = mkQuota(); const st = q.getSettings();
+    const needs = (m) => HHGPlanner.modeNeeds(q.getSettings(), m);
+    q.consume('routesEssentials', 305);                         // 15 left
+    eq(q.bestFittingMode('precise', needs), 'saving');
+    eq(q.bestFittingMode('moderate', needs), 'saving');
+    q.consume('routesEssentials', 10);                          // 5 left
+    eq(q.bestFittingMode('precise', needs), null);
+  });
+
+  await test('downgrade respects a Pro limit of 0 (saving needs no Pro)', () => {
+    const q = mkQuota({ limits: { routesPro: 0 } });
+    eq(q.bestFittingMode('precise', (m) => HHGPlanner.modeNeeds(q.getSettings(), m)), 'saving');
+  });
+
+  const summary = (failed ? 'FAILED ' + failed : 'ALL PASSED') + ' (' + lines.length + ' tests)';
+  document.getElementById('out').textContent = summary + '\n' + lines.join('\n');
+  document.title = summary;
+})();
+</script>

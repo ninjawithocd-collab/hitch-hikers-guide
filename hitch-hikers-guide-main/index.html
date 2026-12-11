@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Hitchhiker's Guide</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="panel">
+    <header class="top">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 32 32" width="34" height="34" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="currentColor"/>
+          <path d="M8 21c4 0 5-10 9-10s3 7 7 7" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="8" cy="21" r="2.4" fill="#fff"/><circle cx="24" cy="18" r="2.4" fill="#fff"/>
+        </svg>
+        <div>
+          <h1>Hitchhiker's Guide</h1>
+          <p class="tag">Find the best place to hop out of the car</p>
+        </div>
+      </div>
+      <button id="settings-btn" class="icon-btn" type="button" aria-label="Settings" title="Settings">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+      </button>
+    </header>
+
+    <div id="banner" class="banner" hidden>Usage limits are off. Calls may be billed.</div>
+
+    <section id="welcome" class="welcome">
+      <p>Enter where you start, where you're going, and where the driver is headed. We check every good place to get out and pick the one that gets you there first.</p>
+      <button id="example-btn" type="button" class="ghost">Try an example trip</button>
+    </section>
+
+    <form id="trip-form" class="card" autocomplete="off">
+      <div class="stops">
+        <label class="field"><span class="badge a">A</span>
+          <span class="lbl">My start (and the driver's)</span>
+          <input id="from-a" type="text" placeholder="Address or lat,lng">
+        </label>
+        <label class="field"><span class="badge b">B</span>
+          <span class="lbl">My destination</span>
+          <input id="to-b" type="text" placeholder="Address or lat,lng">
+        </label>
+        <label class="field"><span class="badge c">C</span>
+          <span class="lbl">The driver's destination</span>
+          <input id="to-c" type="text" placeholder="Address or lat,lng">
+        </label>
+      </div>
+      <label class="plain">
+        <span class="lbl">Departure</span>
+        <input id="depart" type="datetime-local">
+      </label>
+      <div class="plain">
+        <span class="lbl">Mode</span>
+        <div id="modes" class="seg" role="radiogroup"></div>
+      </div>
+      <p id="estimate" class="estimate" aria-live="polite"></p>
+      <button id="plan-btn" type="submit"><span>Find my best stop</span></button>
+    </form>
+
+    <p id="status" class="status" aria-live="polite"></p>
+    <section id="results" class="card" hidden></section>
+
+    <details id="month-panel" class="card">
+      <summary>Usage this billing month</summary>
+      <div id="month-rows"></div>
+      <p id="month-note" class="note"></p>
+    </details>
+  </aside>
+
+  <main id="map">
+    <div id="map-msg">Enter your Google API key in settings to load the map.</div>
+  </main>
+</div>
+
+<dialog id="settings">
+  <form method="dialog" id="settings-form">
+    <h2>Settings</h2>
+
+    <section class="sec">
+      <h3>Google API key</h3>
+      <input id="s-key" type="text" spellcheck="false" aria-label="Google API key" placeholder="Paste your key">
+      <p class="note">Stored in this browser only. Restrict it to http://localhost:8000/* in the Cloud Console.</p>
+      <label class="plain"><span class="lbl">Map ID (optional, for a custom map style)</span>
+        <input id="s-mapid" type="text" spellcheck="false" placeholder="Created under Google Maps Platform → Map Management">
+      </label>
+      <p class="note">Reload the page after changing the key or the Map ID.</p>
+    </section>
+
+    <section class="sec">
+      <h3>Usage limits</h3>
+      <label class="inline"><input id="s-limits-on" type="checkbox"> Limits on</label>
+      <label class="inline"><input id="s-month-cap" type="checkbox"> Monthly free-tier cap</label>
+      <label class="plain narrow"><span class="lbl">Window length (days)</span>
+        <input id="s-window" type="number" min="1" step="1">
+      </label>
+      <div id="s-limit-rows"></div>
+      <p id="s-window-note" class="note"></p>
+    </section>
+
+    <section class="sec">
+      <h3>Planning</h3>
+      <label class="plain narrow"><span class="lbl">Exit buffer (minutes)</span>
+        <input id="s-buffer" type="number" min="0" step="1">
+      </label>
+      <div id="s-mode-rows"></div>
+    </section>
+
+    <section class="sec">
+      <h3>Address autocomplete</h3>
+      <label class="inline"><input id="s-ac-on" type="checkbox"> On</label>
+      <div class="pair">
+        <label class="plain"><span class="lbl">Minimum characters</span>
+          <input id="s-ac-min" type="number" min="1" step="1">
+        </label>
+        <label class="plain"><span class="lbl">Pause after typing (ms)</span>
+          <input id="s-ac-pause" type="number" min="0" step="100">
+        </label>
+      </div>
+    </section>
+
+    <section class="sec">
+      <h3>Test the guard</h3>
+      <p class="note">Fires fake calls that only count. Nothing is sent to Google.</p>
+      <div class="row">
+        <select id="t-sku" aria-label="Billing type"></select>
+        <button type="button" id="t-fire1">Fire 1</button>
+        <button type="button" id="t-fire10">Fire 10</button>
+      </div>
+      <p id="t-result" class="note"></p>
+    </section>
+
+    <div class="foot">
+      <button type="button" id="s-cancel">Cancel</button>
+      <button type="submit" id="s-save" value="save" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="js/config.js"></script>
+<script src="js/quota.js"></script>
+<script src="js/geo.js"></script>
+<script src="js/google.js"></script>
+<script src="js/planner.js"></script>
+<script src="js/autocomplete.js"></script>
+<script src="js/ui.js"></script>
+</body>
+</html>

@@ -1,0 +1,153 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Autocomplete tests</title>
+<body style="font:14px monospace">
+<pre id="out">running…</pre>
+<div id="host"></div>
+<script src="../js/config.js"></script>
+<script src="../js/quota.js"></script>
+<script src="../js/geo.js"></script>
+<script src="../js/google.js"></script>
+<script src="../js/autocomplete.js"></script>
+<script>
+(async function () {
+  const lines = []; let failed = 0;
+  async function test(name, fn) { try { await fn(); lines.push('PASS ' + name); } catch (e) { failed++; lines.push('FAIL ' + name + ' — ' + e.message); } }
+  const eq = (a, b, m) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error((m || '') + ' expected ' + JSON.stringify(b) + ' got ' + JSON.stringify(a)); };
+  const ok = (c, m) => { if (!c) throw new Error(m); };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const mem = () => { const m = {}; return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); } }; };
+
+  const SUGG = { suggestions: [
+    { placePrediction: { placeId: 'P1', text: { text: 'Maplewood 50, Springfield' }, structuredFormat: { mainText: { text: 'Maplewood 50' }, secondaryText: { text: 'Springfield' } } } },
+    { placePrediction: { place: 'places/P2', text: { text: 'Maplewood 5, Shelbyville' } } },
+    { queryPrediction: { text: { text: 'ignored' } } },
+  ] };
+  function make(settings, handler) {
+    const q = HHGQuota.create({ storage: mem() }); if (settings) q.saveSettings(settings);
+    const calls = [];
+    const f = async (url, init) => {
+      const c = { url, headers: init.headers, body: JSON.parse(init.body), aborted: () => init.signal && init.signal.aborted };
+      calls.push(c);
+      const r = handler ? handler(c) : { json: SUGG };
+      return { ok: (r.status || 200) < 400, status: r.status || 200, statusText: 'x', json: async () => r.json };
+    };
+    const g = HHGGoogle.create(q, { getKey: () => 'KEY', fetch: f });
+    return { q, g, calls };
+  }
+  function field(g, q, bias) {
+    const host = document.getElementById('host');
+    const label = document.createElement('label'); const input = document.createElement('input');
+    label.append(input); host.append(label);
+    let n = 0;
+    HHGAutocomplete.attach(input, { google: g, getSettings: () => q.getSettings(), getBias: () => bias || null, newToken: () => 'tok' + (++n) });
+    return { input, box: label.querySelector('.ac-box') };
+  }
+  function type(input, text) { input.value = text; input.dispatchEvent(new Event('input', { bubbles: true })); }
+  const S = { acOn: true, acMinChars: 5, acPauseMs: 40 };
+
+  await test('request: URL, key, body with session token and bias; billed as Places Autocomplete', async () => {
+    const { q, g, calls } = make();
+    const r = await g.autocomplete({ input: 'Maplewood', sessionToken: 'T', bias: { lat: 40, lng: -100 } });
+    eq(calls[0].url, 'https://places.googleapis.com/v1/places:autocomplete');
+    eq(calls[0].headers['X-Goog-Api-Key'], 'KEY');
+    eq(calls[0].body.sessionToken, 'T'); eq(calls[0].body.input, 'Maplewood');
+    eq(calls[0].body.locationBias.circle.center, { latitude: 40, longitude: -100 });
+    eq(q.monthReport().rows.find((x) => x.sku === 'placesAutocomplete').used, 1);
+    eq(r.length, 2); eq(r[0], { placeId: 'P1', text: 'Maplewood 50, Springfield', main: 'Maplewood 50', secondary: 'Springfield' });
+    eq(r[1].placeId, 'P2');
+  });
+
+  await test('place ID becomes a Routes waypoint', () => {
+    eq(HHGGoogle.toWaypoint({ placeId: 'P1' }), { placeId: 'P1' });
+  });
+
+  await test('limit refusal throws QuotaError and sends nothing', async () => {
+    const { g, calls } = make({ limits: { placesAutocomplete: 0 } });
+    let e; try { await g.autocomplete({ input: 'abcde', sessionToken: 'T' }); } catch (x) { e = x; }
+    ok(e instanceof HHGGoogle.QuotaError, 'QuotaError'); eq(calls.length, 0);
+  });
+
+  await test('under the minimum length nothing is sent', async () => {
+    const { q, g, calls } = make(S); const { input } = field(g, q);
+    type(input, 'Mapl'); await sleep(120);
+    eq(calls.length, 0);
+  });
+
+  await test('waits for the pause, then sends one request for the final text', async () => {
+    const { q, g, calls } = make(S); const { input, box } = field(g, q);
+    type(input, 'Maple'); await sleep(15); type(input, 'Maplew'); await sleep(15); type(input, 'Maplewo');
+    eq(calls.length, 0, 'before pause');
+    await sleep(150);
+    eq(calls.length, 1); eq(calls[0].body.input, 'Maplewo');
+    eq(box.querySelectorAll('.ac-item').length, 2);
+  });
+
+  await test('minimum characters and pause are configurable', async () => {
+    const { q, g, calls } = make({ acOn: true, acMinChars: 2, acPauseMs: 10 }); const { input } = field(g, q);
+    type(input, 'Ma'); await sleep(80);
+    eq(calls.length, 1);
+  });
+
+  await test('switched off: nothing is sent', async () => {
+    const { q, g, calls } = make({ acOn: false, acMinChars: 1, acPauseMs: 10 }); const { input } = field(g, q);
+    type(input, 'Maplewood'); await sleep(80); eq(calls.length, 0);
+  });
+
+  await test('lat,lng text never triggers a request', async () => {
+    const { q, g, calls } = make(S); const { input } = field(g, q);
+    type(input, '40.01230,-100.04560'); await sleep(120); eq(calls.length, 0);
+  });
+
+  await test('same text again is served from the cache', async () => {
+    const { q, g, calls } = make(S); const { input, box } = field(g, q);
+    type(input, 'Maplewood'); await sleep(150);
+    type(input, 'Maplewoo'); await sleep(150); type(input, 'Maplewood'); await sleep(150);
+    eq(calls.length, 2, 'Maplewoo is a new text, Maplewood is cached');
+    eq(box.querySelectorAll('.ac-item').length, 2);
+  });
+
+  await test('picking sets the text and place ID, ends the session, and typing clears the ID', async () => {
+    const { q, g, calls } = make(S); const { input, box } = field(g, q);
+    type(input, 'Maplewood'); await sleep(150);
+    eq(calls[0].body.sessionToken, 'tok1');
+    box.querySelector('.ac-item').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    eq(input.value, 'Maplewood 50, Springfield'); eq(input.dataset.placeId, 'P1'); eq(box.hidden, true);
+    type(input, 'Maplewood 50, Springfield x');
+    eq(input.dataset.placeId, undefined);
+    await sleep(150);
+    eq(calls[calls.length - 1].body.sessionToken, 'tok2', 'new session after a pick');
+  });
+
+  await test('keyboard: arrows then Enter picks, Escape closes', async () => {
+    const { q, g } = make(S); const { input, box } = field(g, q);
+    type(input, 'Maplewood'); await sleep(150);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', cancelable: true }));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }));
+    eq(input.dataset.placeId, 'P2');
+    type(input, 'Maplewood'); await sleep(10);
+    await sleep(150);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    eq(box.hidden, true);
+  });
+
+  await test('usage limit shows a note in the dropdown', async () => {
+    const { q, g } = make({ acOn: true, acMinChars: 5, acPauseMs: 10, limits: { placesAutocomplete: 1 } }); const { input, box } = field(g, q);
+    type(input, 'Maple'); await sleep(80);
+    type(input, 'Maplew'); await sleep(80);
+    ok(/limit reached/.test(box.textContent), 'note: ' + box.textContent);
+    eq(box.hidden, false);
+  });
+
+  await test('API error shows a note, not a crash', async () => {
+    const { q, g } = make(S, () => ({ status: 403, json: { error: { message: 'Places API (New) has not been used' } } })); const { input, box } = field(g, q);
+    type(input, 'Maplewood'); await sleep(150);
+    ok(/unavailable/.test(box.textContent), box.textContent);
+  });
+
+  const summary = (failed ? 'FAILED ' + failed : 'ALL PASSED') + ' (' + lines.length + ' tests)';
+  document.getElementById('out').textContent = summary + '\n' + lines.join('\n');
+  document.title = summary;
+})();
+</script>

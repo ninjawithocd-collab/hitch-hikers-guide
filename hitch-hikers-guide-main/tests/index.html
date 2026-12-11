@@ -1,0 +1,179 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Quota guard tests</title>
+<body style="font:14px monospace">
+<pre id="out">running…</pre>
+<script src="../js/config.js"></script>
+<script src="../js/quota.js"></script>
+<script src="../js/google.js"></script>
+<script>
+(async function () {
+  const lines = [];
+  let failed = 0;
+  async function test(name, fn) {
+    try { await fn(); lines.push('PASS ' + name); }
+    catch (e) { failed++; lines.push('FAIL ' + name + ' — ' + e.message); }
+  }
+  function eq(a, b, msg) {
+    if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error((msg || '') + ' expected ' + JSON.stringify(b) + ' got ' + JSON.stringify(a));
+  }
+  const mem = () => { const m = {}; return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); }, _m: m }; };
+  // Local-time date: y, m (1-based), d, hour
+  const at = (y, m, d, h) => new Date(y, m - 1, d, h || 12);
+  function make(now, settings) {
+    const storage = mem();
+    const clock = { t: now };
+    const q = HHGQuota.create({ storage, now: () => clock.t });
+    if (settings) q.saveSettings(settings);
+    return { q, storage, clock };
+  }
+
+  await test('defaults: daily figures and window length 1', () => {
+    const { q } = make(at(2026, 11, 10));
+    eq(q.limitFor('routesEssentials'), 320);
+    eq(q.limitFor('routesPro'), 160);
+    eq(q.getSettings().windowDays, 1);
+  });
+
+  await test('consume counts and blocks at the window limit', () => {
+    const { q } = make(at(2026, 11, 10));
+    eq(q.consume('routesPro', 160).ok, true);
+    const r = q.consume('routesPro', 1);
+    eq(r.ok, false); eq(r.reason, 'window');
+    eq(q.windowReport().rows.find((x) => x.sku === 'routesPro').used, 160);
+  });
+
+  await test('refused call does not change counters', () => {
+    const { q } = make(at(2026, 11, 10));
+    q.consume('routesPro', 150);
+    q.consume('routesPro', 20);
+    eq(q.windowReport().rows.find((x) => x.sku === 'routesPro').used, 150);
+  });
+
+  await test('window counters reset on the next day', () => {
+    const { q, clock } = make(at(2026, 11, 10));
+    q.consume('routesPro', 160);
+    clock.t = at(2026, 11, 11, 0);
+    eq(q.consume('routesPro', 1).ok, true);
+  });
+
+  await test('multi-day window: default limit scales, capped at monthly free', () => {
+    const { q } = make(at(2026, 11, 10), { windowDays: 7 });
+    eq(q.limitFor('routesPro'), 1120);
+    const { q: q2 } = make(at(2026, 11, 10), { windowDays: 60 });
+    eq(q2.limitFor('routesPro'), 5000);
+  });
+
+  await test('multi-day window runs back to back from the save day', () => {
+    const { q, clock } = make(at(2026, 11, 10), { windowDays: 3 });
+    q.consume('routesPro', 100);
+    clock.t = at(2026, 11, 12, 23);               // still day 3 of window
+    eq(q.windowReport().rows.find((x) => x.sku === 'routesPro').used, 100);
+    clock.t = at(2026, 11, 13, 0);                // new window
+    eq(q.windowReport().rows.find((x) => x.sku === 'routesPro').used, 0);
+    eq(q.currentWindow().key, '2026-11-13');
+  });
+
+  await test('changing window length restarts the window today', () => {
+    const { q, clock } = make(at(2026, 11, 10), { windowDays: 3 });
+    clock.t = at(2026, 11, 14);
+    q.saveSettings({ windowDays: 5 });
+    eq(q.currentWindow().key, '2026-11-14');
+  });
+
+  await test('saving other settings keeps the window anchor', () => {
+    const { q, clock } = make(at(2026, 11, 10), { windowDays: 3 });
+    clock.t = at(2026, 11, 14);
+    q.saveSettings({ apiKey: 'abc' });
+    eq(q.currentWindow().key, '2026-11-13');
+  });
+
+  await test('monthly free cap stops a long window from crossing the allowance', () => {
+    const { q, clock } = make(at(2026, 11, 2), { windowDays: 7, limits: { routesPro: 100000 } });
+    eq(q.consume('routesPro', 5000).ok, true);
+    const r = q.consume('routesPro', 1);
+    eq(r.ok, false); eq(r.reason, 'month');
+  });
+
+  await test('monthly cap can be turned off', () => {
+    const { q } = make(at(2026, 11, 2), { windowDays: 7, monthlyCap: false, limits: { routesPro: 100000 } });
+    eq(q.consume('routesPro', 5001).ok, true);
+  });
+
+  await test('limits off: nothing blocked, still counted', () => {
+    const { q } = make(at(2026, 11, 10), { limitsOn: false });
+    eq(q.consume('routesPro', 1000).ok, true);
+    eq(q.monthReport().rows.find((x) => x.sku === 'routesPro').used, 1000);
+    eq(q.estimate({ routesPro: 99999 }).fits, true);
+  });
+
+  await test('limit 0 disables a SKU', () => {
+    const { q } = make(at(2026, 11, 10), { limits: { routesPro: 0 } });
+    eq(q.consume('routesPro', 1).ok, false);
+    eq(q.bestFittingMode('precise'), 'saving');
+  });
+
+  await test('estimate and auto-downgrade', () => {
+    const { q } = make(at(2026, 11, 10));
+    q.consume('routesEssentials', 305);           // 15 left, as in the plan example
+    eq(q.estimate(HHGConfig.MODES.moderate.needs).fits, false);
+    eq(q.bestFittingMode('moderate'), 'saving');
+    q.consume('routesEssentials', 14);            // 1 left
+    eq(q.bestFittingMode('moderate'), null);
+  });
+
+  await test('month key and reset use Pacific time (PST/PDT)', () => {
+    const a = HHGQuota.billingMonth(new Date('2026-11-10T12:00:00Z'));
+    eq(a.key, '2026-11');
+    eq(a.start.toISOString(), '2026-11-01T07:00:00.000Z');   // PDT, UTC-7
+    eq(a.end.toISOString(), '2026-12-01T08:00:00.000Z');     // PST, UTC-8
+    // 2026-12-01T07:30Z is still Nov 30 23:30 Pacific
+    eq(HHGQuota.billingMonth(new Date('2026-12-01T07:30:00Z')).key, '2026-11');
+    eq(HHGQuota.billingMonth(new Date('2026-12-01T08:00:00Z')).key, '2026-12');
+    eq(HHGQuota.billingMonth(new Date('2026-12-31T20:00:00Z')).end.toISOString(), '2027-01-01T08:00:00.000Z');
+  });
+
+  await test('month counter survives window reset and resets at month change', () => {
+    const { q, clock } = make(new Date('2026-11-10T12:00:00Z'));
+    q.consume('routesPro', 10);
+    clock.t = new Date('2026-11-20T12:00:00Z');
+    eq(q.monthReport().rows.find((x) => x.sku === 'routesPro').used, 10);
+    clock.t = new Date('2026-12-01T09:00:00Z');
+    eq(q.monthReport().rows.find((x) => x.sku === 'routesPro').used, 0);
+  });
+
+  await test('projection and overage cost', () => {
+    const { q, clock } = make(new Date('2026-11-16T07:00:00Z'), { limitsOn: false }); // ~half of Nov 1 07:00 → Dec 1 08:00
+    q.consume('routesPro', 4000);
+    const row = q.monthReport().rows.find((x) => x.sku === 'routesPro');
+    if (row.projected < 7700 || row.projected > 8300) throw new Error('projected ' + row.projected);
+    if (row.estCost <= 0) throw new Error('expected positive est cost');
+  });
+
+  await test('storage keys follow the plan', () => {
+    const { q, storage } = make(new Date(2026, 10, 10, 12));
+    q.consume('routesPro', 1);
+    if (!('quota:window:2026-11-10' in storage._m)) throw new Error('missing window key: ' + Object.keys(storage._m));
+    if (!('quota:month:2026-11' in storage._m)) throw new Error('missing month key');
+  });
+
+  await test('broken storage does not throw', () => {
+    const bad = { getItem() { throw new Error('x'); }, setItem() { throw new Error('x'); } };
+    const q = HHGQuota.create({ storage: bad });
+    eq(q.consume('routesPro', 1).ok, true);
+  });
+
+  await test('google.fakeCall goes through the guard', async () => {
+    const { q } = make(at(2026, 11, 10), { limits: { routesPro: 2 } });
+    const g = HHGGoogle.create(q);
+    await g.fakeCall('routesPro'); await g.fakeCall('routesPro');
+    let blocked = false;
+    try { await g.fakeCall('routesPro'); } catch (e) { blocked = e instanceof HHGGoogle.QuotaError; }
+    eq(blocked, true);
+  });
+
+  const summary = (failed ? 'FAILED ' + failed : 'ALL PASSED') + ' (' + lines.length + ' tests)';
+  document.getElementById('out').textContent = summary + '\n' + lines.join('\n');
+  document.title = summary;
+})();
+</script>
